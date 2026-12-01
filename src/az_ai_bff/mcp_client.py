@@ -86,24 +86,41 @@ def _fix_tool_args(
     tool_name: str,
     tool_args: dict[str, Any],
     declared: dict[str, Any],
-) -> dict[str, Any]:
-    """Replace any truncated or wrong runId / pipelineId in *tool_args*.
+) -> tuple[dict[str, Any], list[str]]:
+    """Replace any truncated or wrong ID fields in *tool_args*.
+
+    Returns a ``(fixed_args, corrections)`` tuple.  ``corrections`` is a list
+    of human-readable correction strings (one per corrected field) that the
+    caller should prepend to the tool result message so the AI sees its
+    mistake and uses the right IDs in all subsequent tool calls.
 
     The LLM sometimes truncates large integer IDs (e.g. 1238384 → 1238) even
-    when the prompt says not to.  This guard compares the tool's runId and
-    pipelineId against the values declared in the metadata header and
-    overwrites them if they differ.  It is a no-op when *declared* is empty
-    (no header present) or when the tool does not use those fields.
+    when the prompt says not to.  This guard compares the tool's IDs against
+    the values declared in the metadata header and overwrites them if they
+    differ.  It is a no-op when *declared* is empty (no header present) or
+    when the tool does not use those fields.
+
+    ``buildId`` is an alias for ``runId`` in Azure DevOps — tools such as
+    ``get_failed_tasks`` and ``get_task_log`` use ``buildId`` rather than
+    ``runId``, so both map to the same declared value.
     """
     if not declared:
-        return tool_args
+        return tool_args, []
 
     fixed = dict(tool_args)
+    corrections: list[str] = []
 
-    for key in ("runId", "pipelineId"):
+    # Map each tool argument name to the declared ID it must equal.
+    # buildId is the same value as runId (Azure DevOps uses both names).
+    id_map = {
+        "runId": declared.get("runId"),
+        "buildId": declared.get("runId"),
+        "pipelineId": declared.get("pipelineId"),
+    }
+
+    for key, expected in id_map.items():
         if key not in fixed:
             continue
-        expected = declared.get(key)
         if expected is None:
             continue
         if fixed[key] != expected:
@@ -116,9 +133,13 @@ def _fix_tool_args(
                     "correct_value": expected,
                 },
             )
+            corrections.append(
+                f"[BFF correction: you used {key}={fixed[key]!r} but the correct value is"
+                f" {key}={expected!r} — use {expected!r} for all subsequent {key} arguments]"
+            )
             fixed[key] = expected
 
-    return fixed
+    return fixed, corrections
 
 
 class MCPClient:
@@ -410,9 +431,14 @@ async def run_agentic_analysis(
                     extra={"tool": tool_name, "tool_args": str(tool_args)[:200]},
                 )
 
-                tool_args = _fix_tool_args(tool_name, tool_args, declared_ids)
+                tool_args, corrections = _fix_tool_args(tool_name, tool_args, declared_ids)
 
                 tool_result = await mcp_client.call_tool(tool_name, tool_args)
+
+                # Prepend any ID-correction notices so the AI sees its mistake
+                # in the conversation and uses the right IDs going forward.
+                if corrections:
+                    tool_result = "\n".join(corrections) + "\n" + tool_result
 
                 # Hard-truncate tool results to prevent pipeline data from
                 # flooding the AI context window.  compact_log is NOT applied

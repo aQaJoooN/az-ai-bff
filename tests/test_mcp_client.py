@@ -462,6 +462,78 @@ def test_agentic_analysis_tool_error_does_not_abort_loop() -> None:
     assert "Problem" in result
 
 
+def test_agentic_analysis_id_correction_appears_in_tool_result() -> None:
+    """When the AI uses a wrong ID, the correction notice must be prepended to
+    the tool result so the AI sees it in the conversation history."""
+    # The metadata header declares runId=1244924.  We simulate the AI sending
+    # buildId=1244 (truncated).  The correction notice must appear in the tool
+    # message the loop appends to the conversation.
+    DECLARED_RUN_ID = 1244924
+
+    # The user message contains the MCP metadata block so declared_ids is populated.
+    user_message = (
+        'CRITICAL: when calling MCP tools use ONLY these exact values\n'
+        f'MCP:{{"projectId":"proj-1","runId":"{DECLARED_RUN_ID}","pipelineId":"42"}}\n'
+        "Some log text here."
+    )
+
+    captured_messages: list[list[dict]] = []
+    ai_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if "mcp.test" in host:
+            body = json.loads(request.content)
+            if body.get("method") == "tools/list":
+                return _mcp_rpc_response(_TOOLS_RESPONSE)
+            # MCP tool succeeds — return some content
+            return _mcp_tool_response("timeline data here")
+
+        # AI backend
+        ai_calls["n"] += 1
+        body = json.loads(request.content)
+        captured_messages.append(body["messages"])
+        if ai_calls["n"] == 1:
+            # First call: AI uses wrong buildId (truncated)
+            return httpx.Response(
+                200,
+                json=_ai_tool_call_response(
+                    "get_failed_tasks",
+                    {"projectId": "proj-1", "buildId": 1244},  # wrong — should be 1244924
+                ),
+            )
+        # Second call: AI produces final answer
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nFixed.\n## Solution\n1. Done.\n## Summary\nOK."))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
+            mc = MCPClient(shared, "http://mcp.test")
+            return await run_agentic_analysis(
+                error_logs=user_message,
+                mcp_client=mc,
+                ai_base_url="http://ai.test/v1/chat/completions",
+                ai_model="test-model",
+                ai_credential="",
+                http_client=shared,
+                system_prompt=_DEFAULT_SYSTEM_PROMPT,
+            )
+
+    result = asyncio.run(run())
+    assert "Problem" in result
+
+    # The second AI call should include a tool message that contains the correction
+    assert len(captured_messages) >= 2, "expected at least two AI calls"
+    second_call_messages = captured_messages[1]
+    tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
+    assert tool_messages, "expected a tool result message in the second AI call"
+    tool_content = tool_messages[0].get("content", "")
+    assert "BFF correction" in tool_content, "correction notice must be in the tool message"
+    assert str(DECLARED_RUN_ID) in tool_content, "correct run ID must appear in the correction"
+    assert "1244" in tool_content, "wrong value must be mentioned so AI understands its mistake"
+    # The actual MCP result must still be present after the correction
+    assert "timeline data here" in tool_content
+
+
 # ---------------------------------------------------------------------------
 # Integration: analyze route — mcp_enabled=false (standard path unchanged)
 # ---------------------------------------------------------------------------
@@ -627,6 +699,37 @@ def test_analyze_agentic_path_no_auth_header_when_no_token() -> None:
         )
 
     assert all(h == "" for h in mcp_auth)
+
+
+def test_fix_tool_args_corrects_build_id() -> None:
+    """buildId must be corrected to the declared runId value when the LLM truncates it."""
+    from az_ai_bff.mcp_client import _fix_tool_args
+
+    declared = {"projectId": "proj-guid", "runId": 1244924, "pipelineId": 7426}
+
+    # LLM truncated buildId 1244924 → 1244 — must be corrected and a message returned
+    fixed, corrections = _fix_tool_args("get_failed_tasks", {"projectId": "proj-guid", "buildId": 1244}, declared)
+    assert fixed["buildId"] == 1244924
+    assert len(corrections) == 1
+    assert "1244924" in corrections[0]
+    assert "buildId" in corrections[0]
+
+    # Already correct — must be a no-op with no corrections
+    fixed2, corrections2 = _fix_tool_args("get_task_log", {"projectId": "proj-guid", "buildId": 1244924, "logId": 7}, declared)
+    assert fixed2["buildId"] == 1244924
+    assert corrections2 == []
+
+    # Tools that use runId (not buildId) must still be corrected as before
+    fixed3, corrections3 = _fix_tool_args("get_pipeline_run", {"projectId": "proj-guid", "runId": 1244}, declared)
+    assert fixed3["runId"] == 1244924
+    assert len(corrections3) == 1
+    assert "runId" in corrections3[0]
+
+    # pipelineId correction
+    fixed4, corrections4 = _fix_tool_args("list_pipeline_runs", {"pipelineId": 74}, declared)
+    assert fixed4["pipelineId"] == 7426
+    assert len(corrections4) == 1
+    assert "pipelineId" in corrections4[0]
 
 
 def test_analyze_agentic_path_does_not_send_logs_to_ai() -> None:
