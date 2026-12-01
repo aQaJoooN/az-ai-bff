@@ -48,6 +48,10 @@ _MAX_ITERATIONS = 10
 # structured JSON rather than log text.
 _MCP_TOOL_RESULT_CHAR_LIMIT = 20_000
 
+# Minimum number of digits an integer argument must have before the truncation
+# heuristic considers it a candidate for a declared ID.  Small values like
+# logId=7 or top=10 must never be treated as truncated versions of a 7-digit ID.
+_MIN_HEURISTIC_DIGITS = 3
 
 # Regex to extract the declared MCP IDs from the metadata header injected by
 # _build_metadata_block.  Example header line:
@@ -82,6 +86,13 @@ def _extract_declared_ids(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return {}
 
 
+def _correction_message(key: str, llm_value: int, correct_value: int) -> str:
+    return (
+        f"[BFF correction: you used {key}={llm_value!r} but the correct value is"
+        f" {key}={correct_value!r} — use {correct_value!r} for all subsequent {key} arguments]"
+    )
+
+
 def _fix_tool_args(
     tool_name: str,
     tool_args: dict[str, Any],
@@ -91,18 +102,37 @@ def _fix_tool_args(
 
     Returns a ``(fixed_args, corrections)`` tuple.  ``corrections`` is a list
     of human-readable correction strings (one per corrected field) that the
-    caller should prepend to the tool result message so the AI sees its
-    mistake and uses the right IDs in all subsequent tool calls.
+    caller prepends to the tool result message so the AI sees its mistake and
+    uses the right IDs in all subsequent tool calls.
 
-    The LLM sometimes truncates large integer IDs (e.g. 1238384 → 1238) even
-    when the prompt says not to.  This guard compares the tool's IDs against
-    the values declared in the metadata header and overwrites them if they
-    differ.  It is a no-op when *declared* is empty (no header present) or
-    when the tool does not use those fields.
+    Two complementary layers guard against LLM ID truncation:
 
-    ``buildId`` is an alias for ``runId`` in Azure DevOps — tools such as
-    ``get_failed_tasks`` and ``get_task_log`` use ``buildId`` rather than
-    ``runId``, so both map to the same declared value.
+    **Layer 1 — named aliases.**  An explicit map from every known tool
+    argument name to the declared ID it must equal.  This covers all
+    parameter names we have already observed in the wild and produces the
+    most precise correction messages.
+
+    Known aliases
+    ~~~~~~~~~~~~~
+    - ``runId`` / ``buildId``  → declared ``runId``
+      (Azure DevOps exposes the same build number under both names depending
+      on the tool: pipeline tools use ``runId``, build tools use ``buildId``.)
+    - ``pipelineId`` / ``definitionId``  → declared ``pipelineId``
+      (Pipeline-run tools use ``pipelineId``; ``get_pipeline_definition``
+      and similar use ``definitionId``.)
+
+    **Layer 2 — prefix heuristic.**  For every integer argument not already
+    handled by Layer 1, the heuristic checks whether the LLM's value looks
+    like a truncated prefix of any declared ID:
+    ``str(declared_id).startswith(str(llm_value))``.
+    If it does, the argument is replaced with the full declared value and a
+    correction message is emitted.  The heuristic is intentionally
+    conservative: it only fires when the LLM value has at least
+    ``_MIN_HEURISTIC_DIGITS`` digits, so small values such as ``logId=7``
+    or ``top=10`` are never mistakenly promoted to a 7-digit ID.
+
+    Both layers are no-ops when *declared* is empty (no metadata header
+    present, e.g. in tests that do not inject the block).
     """
     if not declared:
         return tool_args, []
@@ -110,34 +140,63 @@ def _fix_tool_args(
     fixed = dict(tool_args)
     corrections: list[str] = []
 
-    # Map each tool argument name to the declared ID it must equal.
-    # buildId is the same value as runId (Azure DevOps uses both names).
-    id_map = {
-        "runId": declared.get("runId"),
-        "buildId": declared.get("runId"),
-        "pipelineId": declared.get("pipelineId"),
+    # --- Layer 1: named aliases -------------------------------------------
+
+    # Map argument name → (declared value, human label used in the correction).
+    # Using a plain dict keeps the order deterministic and avoids the O(n²)
+    # scan that a list of tuples would require.
+    named_map: dict[str, int | None] = {
+        "runId":        declared.get("runId"),
+        "buildId":      declared.get("runId"),       # same value, build-API name
+        "pipelineId":   declared.get("pipelineId"),
+        "definitionId": declared.get("pipelineId"),  # same value, definition-API name
     }
 
-    for key, expected in id_map.items():
-        if key not in fixed:
+    handled_keys: set[str] = set()
+
+    for key, expected in named_map.items():
+        if key not in fixed or expected is None:
             continue
-        if expected is None:
-            continue
-        if fixed[key] != expected:
+        handled_keys.add(key)
+        llm_value = fixed[key]
+        if llm_value != expected:
             logger.warning(
                 "mcp_id_corrected",
-                extra={
-                    "tool": tool_name,
-                    "field": key,
-                    "llm_value": fixed[key],
-                    "correct_value": expected,
-                },
+                extra={"tool": tool_name, "field": key, "llm_value": llm_value, "correct_value": expected},
             )
-            corrections.append(
-                f"[BFF correction: you used {key}={fixed[key]!r} but the correct value is"
-                f" {key}={expected!r} — use {expected!r} for all subsequent {key} arguments]"
-            )
+            corrections.append(_correction_message(key, llm_value, expected))
             fixed[key] = expected
+
+    # --- Layer 2: prefix heuristic ----------------------------------------
+
+    # Collect the declared integer IDs we can match against.
+    declared_int_ids: list[tuple[str, int]] = [
+        (label, value)
+        for label, value in (
+            ("runId",      declared.get("runId")),
+            ("pipelineId", declared.get("pipelineId")),
+        )
+        if value is not None
+    ]
+
+    for key, value in fixed.items():
+        if key in handled_keys:
+            continue
+        if not isinstance(value, int):
+            continue
+        value_str = str(value)
+        if len(value_str) < _MIN_HEURISTIC_DIGITS:
+            continue
+        for label, declared_id in declared_int_ids:
+            declared_str = str(declared_id)
+            if declared_str.startswith(value_str) and value != declared_id:
+                logger.warning(
+                    "mcp_id_corrected",
+                    extra={"tool": tool_name, "field": key, "llm_value": value, "correct_value": declared_id},
+                )
+                corrections.append(_correction_message(key, value, declared_id))
+                fixed[key] = declared_id
+                break  # one match per argument is enough
 
     return fixed, corrections
 
@@ -195,19 +254,17 @@ class MCPClient:
         if result is None:
             return []
         tools_raw: list[dict] = result.get("tools", [])
-        openai_tools: list[dict[str, Any]] = []
-        for t in tools_raw:
-            openai_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t["name"],
-                        "description": t.get("description", ""),
-                        "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
-                    },
-                }
-            )
-        return openai_tools
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in tools_raw
+        ]
 
     # ------------------------------------------------------------------
     # Tool execution
@@ -226,9 +283,7 @@ class MCPClient:
             "params": {"name": name, "arguments": arguments},
         }
         try:
-            response = await self._client.post(
-                self._url, json=payload, headers=self._headers
-            )
+            response = await self._client.post(self._url, json=payload, headers=self._headers)
             response.raise_for_status()
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
             logger.warning("mcp_tool_call_failed", extra={"tool": name, "error": str(exc)})
@@ -269,9 +324,7 @@ class MCPClient:
         """Send one raw JSON-RPC request; return the ``result`` field or ``None``."""
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         try:
-            response = await self._client.post(
-                self._url, json=payload, headers=self._headers
-            )
+            response = await self._client.post(self._url, json=payload, headers=self._headers)
             response.raise_for_status()
             body = response.json()
         except Exception as exc:
@@ -310,22 +363,20 @@ async def run_agentic_analysis(
 
     Raises ``AgenticLoopError`` only for unrecoverable AI backend failures
     (network errors, bad responses).  MCP tool failures are silently
-    embedded in the conversation as error strings.
+    embedded in the conversation as error strings so the AI can reason about
+    them and still produce an answer.
     """
-    # 1. Build tool catalogue
     tools = await mcp_client.list_tools()
-
     if not tools:
         logger.warning("mcp_no_tools_available")
 
-    # 2. Initial conversation
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": error_logs},
     ]
 
-    # Extract the declared MCP IDs from the user message once so we can
-    # correct any truncated values the model passes to tool calls.
+    # Extract the declared MCP IDs once so we can correct any truncated values
+    # the model passes to tool calls throughout the loop.
     declared_ids = _extract_declared_ids(messages)
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -333,10 +384,7 @@ async def run_agentic_analysis(
         headers["Authorization"] = f"Bearer {ai_credential}"
 
     for iteration in range(_MAX_ITERATIONS):
-        payload: dict[str, Any] = {
-            "model": ai_model,
-            "messages": messages,
-        }
+        payload: dict[str, Any] = {"model": ai_model, "messages": messages}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -347,11 +395,6 @@ async def run_agentic_analysis(
             "mcp_agentic_iteration",
             extra={"iteration": iteration, "messages": len(messages)},
         )
-
-        # Debug: log the full request payload sent to the AI backend.
-        # Each message is logged individually so very long content is still
-        # readable in structured logs.  Credentials are never included —
-        # only the payload body (messages, tools, model, token limits).
         logger.debug(
             "mcp_agentic_request",
             extra={
@@ -373,7 +416,6 @@ async def run_agentic_analysis(
             },
         )
 
-        # Call AI backend
         try:
             response = await http_client.post(ai_base_url, json=payload, headers=headers)
             response.raise_for_status()
@@ -396,9 +438,7 @@ async def run_agentic_analysis(
         # Append the full assistant message (including tool_calls if any)
         messages.append(assistant_message)
 
-        # --- Done ---
         if finish_reason == "stop":
-            # Extract the final answer from content or reasoning_content
             content = assistant_message.get("content") or ""
             if not content.strip():
                 content = assistant_message.get("reasoning_content") or ""
@@ -410,13 +450,11 @@ async def run_agentic_analysis(
             )
             return content.strip()
 
-        # --- Tool calls ---
         if finish_reason == "tool_calls":
             tool_calls = assistant_message.get("tool_calls", [])
             if not tool_calls:
                 raise AgenticLoopError("finish_reason was tool_calls but no tool_calls in message")
 
-            # Execute every requested tool and append results
             for tc in tool_calls:
                 tool_id = tc.get("id", "unknown")
                 fn = tc.get("function", {})
@@ -432,30 +470,26 @@ async def run_agentic_analysis(
                 )
 
                 tool_args, corrections = _fix_tool_args(tool_name, tool_args, declared_ids)
-
                 tool_result = await mcp_client.call_tool(tool_name, tool_args)
 
-                # Prepend any ID-correction notices so the AI sees its mistake
-                # in the conversation and uses the right IDs going forward.
+                # Prepend correction notices so the AI sees its mistakes in the
+                # conversation history and self-corrects for subsequent calls.
                 if corrections:
                     tool_result = "\n".join(corrections) + "\n" + tool_result
 
-                # Hard-truncate tool results to prevent pipeline data from
-                # flooding the AI context window.  compact_log is NOT applied
-                # here because MCP responses are often structured JSON (not log
-                # text).  A plain character-based cap with a clear note is
-                # sufficient and safe for all MCP response types.
-                if len(tool_result) > _MCP_TOOL_RESULT_CHAR_LIMIT:
-                    truncated_chars = len(tool_result) - _MCP_TOOL_RESULT_CHAR_LIMIT
+                original_chars = len(tool_result)
+                if original_chars > _MCP_TOOL_RESULT_CHAR_LIMIT:
+                    truncated_chars = original_chars - _MCP_TOOL_RESULT_CHAR_LIMIT
                     tool_result = (
                         tool_result[:_MCP_TOOL_RESULT_CHAR_LIMIT]
-                        + f"\n[... {truncated_chars} characters truncated — only logs are compressed, full pipeline data was truncated to fit context window]"
+                        + f"\n[... {truncated_chars} characters truncated"
+                        " — full pipeline data was truncated to fit context window]"
                     )
                     logger.info(
                         "mcp_tool_result_truncated",
                         extra={
                             "tool": tool_name,
-                            "original_chars": len(tool_result),
+                            "original_chars": original_chars,
                             "limit": _MCP_TOOL_RESULT_CHAR_LIMIT,
                             "truncated_chars": truncated_chars,
                         },
@@ -470,17 +504,11 @@ async def run_agentic_analysis(
                     },
                 )
 
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_id,
-                        "content": tool_result,
-                    }
-                )
-            # Loop back to AI with updated messages
-            continue
+                messages.append({"role": "tool", "tool_call_id": tool_id, "content": tool_result})
 
-        # Unexpected finish_reason — treat whatever content is there as the answer
+            continue  # loop back to AI with updated messages
+
+        # Unexpected finish_reason — use whatever content is present as the answer
         content = assistant_message.get("content") or assistant_message.get("reasoning_content") or ""
         if content.strip():
             logger.warning(

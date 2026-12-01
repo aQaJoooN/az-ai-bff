@@ -1,4 +1,4 @@
-"""Tests for MCPClient, run_agentic_analysis, and the analyze route agentic fork."""
+"""Tests for MCPClient, _fix_tool_args, run_agentic_analysis, and the analyze route agentic fork."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from fastapi.testclient import TestClient
 
 from az_ai_bff.app import create_app
 from az_ai_bff.config import Settings
-from az_ai_bff.mcp_client import AgenticLoopError, MCPClient, run_agentic_analysis
+from az_ai_bff.mcp_client import AgenticLoopError, MCPClient, _fix_tool_args, run_agentic_analysis
 
 
 # ---------------------------------------------------------------------------
-# Shared fixtures
+# Shared test data
 # ---------------------------------------------------------------------------
 
 BUILD_URL = (
@@ -75,12 +75,21 @@ _TOOLS_RESPONSE = {
     ]
 }
 
+_DEFAULT_SYSTEM_PROMPT = Settings(
+    trusted_proxy_addresses=["127.0.0.1"],
+    backend_url="http://ai.test/chat",
+    backend_model="m",
+    response_timeout_seconds=30,
+    azure_token="tok",
+).analyze_system_prompt
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def _mcp_rpc_response(result: object) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={"jsonrpc": "2.0", "id": 1, "result": result},
-    )
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
 
 def _mcp_tool_response(text: str, is_error: bool = False) -> httpx.Response:
@@ -97,6 +106,43 @@ def _mcp_tool_response(text: str, is_error: bool = False) -> httpx.Response:
     )
 
 
+def _ai_stop_response(answer: str) -> dict:
+    """Minimal AI response with finish_reason=stop."""
+    return {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": answer, "reasoning_content": ""},
+            }
+        ]
+    }
+
+
+def _ai_tool_call_response(tool_name: str, arguments: dict, call_id: str = "tc1") -> dict:
+    """Minimal AI response with finish_reason=tool_calls."""
+    return {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "arguments": json.dumps(arguments),
+                            },
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+
+
 def _azure_handler(request: httpx.Request) -> httpx.Response:
     path = request.url.path
     if path.endswith("/builds/1116401") and "timeline" not in path and "logs" not in path:
@@ -110,7 +156,11 @@ def _azure_handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404)
 
 
-def _make_settings(mcp_enabled: bool = False, mcp_url: str | None = None, mcp_token: str | None = None) -> Settings:
+def _make_settings(
+    mcp_enabled: bool = False,
+    mcp_url: str | None = None,
+    mcp_token: str | None = None,
+) -> Settings:
     return Settings(
         trusted_proxy_addresses=["127.0.0.1"],
         access_credential="secret",
@@ -161,6 +211,118 @@ def test_blank_mcp_token_treated_as_none() -> None:
 
 
 # ---------------------------------------------------------------------------
+# _fix_tool_args — Layer 1: named aliases
+# ---------------------------------------------------------------------------
+
+# Declared IDs used across all _fix_tool_args tests.
+_DECLARED = {"projectId": "proj-guid", "runId": 1244924, "pipelineId": 7426}
+
+
+def test_fix_named_runid_truncated() -> None:
+    fixed, corrections = _fix_tool_args("get_pipeline_run", {"runId": 1244}, _DECLARED)
+    assert fixed["runId"] == 1244924
+    assert len(corrections) == 1
+    assert "runId" in corrections[0]
+    assert "1244924" in corrections[0]
+
+
+def test_fix_named_buildid_truncated() -> None:
+    fixed, corrections = _fix_tool_args("get_failed_tasks", {"buildId": 1244}, _DECLARED)
+    assert fixed["buildId"] == 1244924
+    assert len(corrections) == 1
+    assert "buildId" in corrections[0]
+    assert "1244924" in corrections[0]
+
+
+def test_fix_named_pipelineid_truncated() -> None:
+    fixed, corrections = _fix_tool_args("list_pipeline_runs", {"pipelineId": 74}, _DECLARED)
+    assert fixed["pipelineId"] == 7426
+    assert len(corrections) == 1
+    assert "pipelineId" in corrections[0]
+
+
+def test_fix_named_definitionid_truncated() -> None:
+    """definitionId is an alias for pipelineId used by get_pipeline_definition."""
+    fixed, corrections = _fix_tool_args("get_pipeline_definition", {"definitionId": 742}, _DECLARED)
+    assert fixed["definitionId"] == 7426
+    assert len(corrections) == 1
+    assert "definitionId" in corrections[0]
+    assert "7426" in corrections[0]
+
+
+def test_fix_named_already_correct_is_noop() -> None:
+    args = {"buildId": 1244924, "logId": 7}
+    fixed, corrections = _fix_tool_args("get_task_log", args, _DECLARED)
+    assert fixed == args
+    assert corrections == []
+
+
+def test_fix_no_declared_ids_is_noop() -> None:
+    args = {"runId": 999, "pipelineId": 1}
+    fixed, corrections = _fix_tool_args("some_tool", args, {})
+    assert fixed == args
+    assert corrections == []
+
+
+# ---------------------------------------------------------------------------
+# _fix_tool_args — Layer 2: prefix heuristic
+# ---------------------------------------------------------------------------
+
+def test_heuristic_catches_unknown_alias() -> None:
+    """An unrecognised argument name that is a prefix of a declared ID is corrected."""
+    # 'definitionId' is now in Layer 1, so use a hypothetical unknown alias.
+    args = {"someUnknownRunAlias": 1244}
+    fixed, corrections = _fix_tool_args("future_tool", args, _DECLARED)
+    assert fixed["someUnknownRunAlias"] == 1244924
+    assert len(corrections) == 1
+    assert "1244924" in corrections[0]
+
+
+def test_heuristic_catches_definition_id_prefix() -> None:
+    """definitionId=742 is a prefix of pipelineId=7426 — heuristic must catch it
+    even if the named map didn't exist (validate the heuristic independently)."""
+    # Remove 'definitionId' from named map by using a declared dict with no pipelineId,
+    # forcing the heuristic path for a custom key.
+    declared_run_only = {"projectId": "p", "runId": 1244924}
+    args = {"customRunField": 1244}
+    fixed, corrections = _fix_tool_args("tool", args, declared_run_only)
+    assert fixed["customRunField"] == 1244924
+    assert corrections
+
+
+def test_heuristic_ignores_small_integers() -> None:
+    """Values with fewer than 3 digits must never be treated as truncated IDs."""
+    # logId=7 — single digit, must not be matched against 7426
+    args = {"logId": 7}
+    fixed, corrections = _fix_tool_args("get_task_log", args, _DECLARED)
+    assert fixed["logId"] == 7
+    assert corrections == []
+
+
+def test_heuristic_ignores_non_prefix_integers() -> None:
+    """An integer that is not a prefix of any declared ID must not be touched."""
+    args = {"someCount": 999}  # 999 is not a prefix of 1244924 or 7426
+    fixed, corrections = _fix_tool_args("tool", args, _DECLARED)
+    assert fixed["someCount"] == 999
+    assert corrections == []
+
+
+def test_heuristic_ignores_string_values() -> None:
+    """Non-integer arguments must never be matched by the heuristic."""
+    args = {"ref": "124"}  # string "124" — not an int, must not be touched
+    fixed, corrections = _fix_tool_args("tool", args, _DECLARED)
+    assert fixed["ref"] == "124"
+    assert corrections == []
+
+
+def test_named_layer_takes_priority_over_heuristic() -> None:
+    """When a key is in the named map, the heuristic must not fire a second correction."""
+    # buildId=1244 is handled by Layer 1; Layer 2 must not add a duplicate correction.
+    _, corrections = _fix_tool_args("get_failed_tasks", {"buildId": 1244}, _DECLARED)
+    assert len(corrections) == 1
+
+
+# ---------------------------------------------------------------------------
 # MCPClient.list_tools
 # ---------------------------------------------------------------------------
 
@@ -205,8 +367,7 @@ def test_call_tool_returns_text_on_success() -> None:
             mc = MCPClient(client, "http://mcp.test")
             return await mc.call_tool("get_pipeline_run_yaml", {"runId": 1})
 
-    result = asyncio.run(run())
-    assert "trigger:" in result
+    assert "trigger:" in asyncio.run(run())
 
 
 def test_call_tool_returns_error_string_on_mcp_error() -> None:
@@ -218,8 +379,7 @@ def test_call_tool_returns_error_string_on_mcp_error() -> None:
             mc = MCPClient(client, "http://mcp.test")
             return await mc.call_tool("get_me", {})
 
-    result = asyncio.run(run())
-    assert "[tool error:" in result
+    assert "[tool error:" in asyncio.run(run())
 
 
 def test_call_tool_returns_error_string_on_network_failure() -> None:
@@ -231,8 +391,7 @@ def test_call_tool_returns_error_string_on_network_failure() -> None:
             mc = MCPClient(client, "http://mcp.test")
             return await mc.call_tool("get_pipeline_run_yaml", {"runId": 1})
 
-    result = asyncio.run(run())
-    assert "[tool error:" in result
+    assert "[tool error:" in asyncio.run(run())
 
 
 def test_call_tool_returns_error_string_on_http_500() -> None:
@@ -244,8 +403,7 @@ def test_call_tool_returns_error_string_on_http_500() -> None:
             mc = MCPClient(client, "http://mcp.test")
             return await mc.call_tool("get_pipeline_run_yaml", {"runId": 1})
 
-    result = asyncio.run(run())
-    assert "[tool error:" in result
+    assert "[tool error:" in asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------
@@ -288,114 +446,56 @@ def test_no_auth_header_when_no_token() -> None:
 # run_agentic_analysis
 # ---------------------------------------------------------------------------
 
-def _ai_stop_response(answer: str) -> dict:
-    """AI backend response with finish_reason=stop."""
-    return {
-        "choices": [
-            {
-                "finish_reason": "stop",
-                "message": {"role": "assistant", "content": answer, "reasoning_content": ""},
-            }
-        ]
-    }
-
-
-def _ai_tool_call_response(tool_name: str, arguments: dict, call_id: str = "tc1") -> dict:
-    """AI backend response with finish_reason=tool_calls."""
-    return {
-        "choices": [
-            {
-                "finish_reason": "tool_calls",
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": tool_name,
-                                "arguments": json.dumps(arguments),
-                            },
-                        }
-                    ],
-                },
-            }
-        ]
-    }
-
-
-_DEFAULT_SYSTEM_PROMPT = Settings(
-    trusted_proxy_addresses=["127.0.0.1"],
-    backend_url="http://ai.test/chat",
-    backend_model="m",
-    response_timeout_seconds=30,
-    azure_token="tok",
-).analyze_system_prompt
-
-
-def test_agentic_analysis_single_round_no_tool_calls() -> None:
+def test_agentic_single_round_no_tool_calls() -> None:
     """AI answers immediately without calling any tools."""
-    mcp_call_count = {"n": 0}
-
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "mcp.test" in host:
-            mcp_call_count["n"] += 1
+        if "mcp.test" in request.url.host:
             return _mcp_rpc_response(_TOOLS_RESPONSE)
-        # AI backend
         return httpx.Response(200, json=_ai_stop_response("## Problem\nRoot cause.\n## Solution\n1. Fix it.\n## Summary\nFixed."))
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as ai_client:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mcp_http:
-                mc = MCPClient(mcp_http, "http://mcp.test")
-                return await run_agentic_analysis(
-                    error_logs="error: build failed",
-                    mcp_client=mc,
-                    ai_base_url="http://ai.test/v1/chat/completions",
-                    ai_model="test-model",
-                    ai_credential="",
-                    http_client=ai_client,
-                    system_prompt=_DEFAULT_SYSTEM_PROMPT,
-                )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
+            return await run_agentic_analysis(
+                error_logs="error: build failed",
+                mcp_client=mc,
+                ai_base_url="http://ai.test/v1/chat/completions",
+                ai_model="test-model",
+                ai_credential="",
+                http_client=client,
+                system_prompt=_DEFAULT_SYSTEM_PROMPT,
+            )
 
     result = asyncio.run(run())
     assert "Problem" in result
     assert "Solution" in result
 
 
-def test_agentic_analysis_one_tool_call_then_stop() -> None:
+def test_agentic_one_tool_call_then_stop() -> None:
     """AI calls one tool, gets result, then produces final answer."""
     call_sequence: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "mcp.test" in host:
+        if "mcp.test" in request.url.host:
             body = json.loads(request.content)
-            method = body.get("method", "")
-            if method == "tools/list":
+            if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
-            # tools/call
-            tool = body.get("params", {}).get("name", "")
-            call_sequence.append(tool)
+            call_sequence.append(body.get("params", {}).get("name", ""))
             return _mcp_tool_response("trigger:\n  - main\nsteps:\n  - script: echo hello")
-
-        # AI backend — first call returns tool_calls, second returns stop
         if len(call_sequence) == 0:
             return httpx.Response(200, json=_ai_tool_call_response("get_pipeline_run_yaml", {"runId": 1}))
         return httpx.Response(200, json=_ai_stop_response("## Problem\nFound via YAML.\n## Solution\n1. Fix.\n## Summary\nDone."))
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
-            mc = MCPClient(shared, "http://mcp.test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
             return await run_agentic_analysis(
                 error_logs="error: nuget restore failed",
                 mcp_client=mc,
                 ai_base_url="http://ai.test/v1/chat/completions",
                 ai_model="test-model",
                 ai_credential="",
-                http_client=shared,
+                http_client=client,
                 system_prompt=_DEFAULT_SYSTEM_PROMPT,
             )
 
@@ -404,22 +504,22 @@ def test_agentic_analysis_one_tool_call_then_stop() -> None:
     assert "Problem" in result
 
 
-def test_agentic_analysis_raises_on_ai_network_error() -> None:
+def test_agentic_raises_on_ai_network_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if "mcp.test" in request.url.host:
             return _mcp_rpc_response(_TOOLS_RESPONSE)
         raise httpx.ConnectError("refused")
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
-            mc = MCPClient(shared, "http://mcp.test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
             await run_agentic_analysis(
                 error_logs="error: build failed",
                 mcp_client=mc,
                 ai_base_url="http://ai.test/v1/chat/completions",
                 ai_model="test-model",
                 ai_credential="",
-                http_client=shared,
+                http_client=client,
                 system_prompt=_DEFAULT_SYSTEM_PROMPT,
             )
 
@@ -427,52 +527,43 @@ def test_agentic_analysis_raises_on_ai_network_error() -> None:
         asyncio.run(run())
 
 
-def test_agentic_analysis_tool_error_does_not_abort_loop() -> None:
+def test_agentic_tool_error_does_not_abort_loop() -> None:
     """A tool failure is embedded as an error string — the AI still gets a response."""
     ai_calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "mcp.test" in host:
+        if "mcp.test" in request.url.host:
             body = json.loads(request.content)
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
-            # tool call always fails
             return httpx.Response(503)
-
         ai_calls["n"] += 1
         if ai_calls["n"] == 1:
             return httpx.Response(200, json=_ai_tool_call_response("get_pipeline_run_yaml", {"runId": 1}))
-        return httpx.Response(200, json=_ai_stop_response("## Problem\nTool failed but I answered anyway.\n## Solution\n1. Fix.\n## Summary\nDone."))
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nTool failed but I answered.\n## Solution\n1. Fix.\n## Summary\nDone."))
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
-            mc = MCPClient(shared, "http://mcp.test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
             return await run_agentic_analysis(
                 error_logs="error: build failed",
                 mcp_client=mc,
                 ai_base_url="http://ai.test/v1/chat/completions",
                 ai_model="test-model",
                 ai_credential="",
-                http_client=shared,
+                http_client=client,
                 system_prompt=_DEFAULT_SYSTEM_PROMPT,
             )
 
-    result = asyncio.run(run())
-    assert "Problem" in result
+    assert "Problem" in asyncio.run(run())
 
 
-def test_agentic_analysis_id_correction_appears_in_tool_result() -> None:
-    """When the AI uses a wrong ID, the correction notice must be prepended to
-    the tool result so the AI sees it in the conversation history."""
-    # The metadata header declares runId=1244924.  We simulate the AI sending
-    # buildId=1244 (truncated).  The correction notice must appear in the tool
-    # message the loop appends to the conversation.
+def test_agentic_id_correction_appears_in_tool_result() -> None:
+    """When the AI uses a wrong ID the correction notice must be prepended to the
+    tool result message so the AI sees it in the conversation history."""
     DECLARED_RUN_ID = 1244924
-
-    # The user message contains the MCP metadata block so declared_ids is populated.
     user_message = (
-        'CRITICAL: when calling MCP tools use ONLY these exact values\n'
+        "CRITICAL: when calling MCP tools use ONLY these exact values\n"
         f'MCP:{{"projectId":"proj-1","runId":"{DECLARED_RUN_ID}","pipelineId":"42"}}\n'
         "Some log text here."
     )
@@ -481,61 +572,108 @@ def test_agentic_analysis_id_correction_appears_in_tool_result() -> None:
     ai_calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "mcp.test" in host:
+        if "mcp.test" in request.url.host:
             body = json.loads(request.content)
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
-            # MCP tool succeeds — return some content
             return _mcp_tool_response("timeline data here")
-
-        # AI backend
         ai_calls["n"] += 1
-        body = json.loads(request.content)
-        captured_messages.append(body["messages"])
+        captured_messages.append(json.loads(request.content)["messages"])
         if ai_calls["n"] == 1:
-            # First call: AI uses wrong buildId (truncated)
             return httpx.Response(
                 200,
                 json=_ai_tool_call_response(
                     "get_failed_tasks",
-                    {"projectId": "proj-1", "buildId": 1244},  # wrong — should be 1244924
+                    {"projectId": "proj-1", "buildId": 1244},  # truncated — should be 1244924
                 ),
             )
-        # Second call: AI produces final answer
         return httpx.Response(200, json=_ai_stop_response("## Problem\nFixed.\n## Solution\n1. Done.\n## Summary\nOK."))
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
-            mc = MCPClient(shared, "http://mcp.test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
             return await run_agentic_analysis(
                 error_logs=user_message,
                 mcp_client=mc,
                 ai_base_url="http://ai.test/v1/chat/completions",
                 ai_model="test-model",
                 ai_credential="",
-                http_client=shared,
+                http_client=client,
                 system_prompt=_DEFAULT_SYSTEM_PROMPT,
             )
 
     result = asyncio.run(run())
     assert "Problem" in result
 
-    # The second AI call should include a tool message that contains the correction
     assert len(captured_messages) >= 2, "expected at least two AI calls"
-    second_call_messages = captured_messages[1]
-    tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
+    tool_messages = [m for m in captured_messages[1] if m.get("role") == "tool"]
     assert tool_messages, "expected a tool result message in the second AI call"
-    tool_content = tool_messages[0].get("content", "")
-    assert "BFF correction" in tool_content, "correction notice must be in the tool message"
-    assert str(DECLARED_RUN_ID) in tool_content, "correct run ID must appear in the correction"
-    assert "1244" in tool_content, "wrong value must be mentioned so AI understands its mistake"
-    # The actual MCP result must still be present after the correction
+    tool_content = tool_messages[0]["content"]
+    assert "BFF correction" in tool_content
+    assert str(DECLARED_RUN_ID) in tool_content
+    assert "1244" in tool_content
+    # MCP result must still be present after the correction prefix
     assert "timeline data here" in tool_content
 
 
+def test_agentic_definitionid_correction_appears_in_tool_result() -> None:
+    """definitionId truncation (742 instead of 7426) must be caught and corrected."""
+    DECLARED_PIPELINE_ID = 7426
+    user_message = (
+        "CRITICAL: when calling MCP tools use ONLY these exact values\n"
+        f'MCP:{{"projectId":"proj-1","runId":"1245181","pipelineId":"{DECLARED_PIPELINE_ID}"}}\n'
+        "Some log text here."
+    )
+
+    captured_messages: list[list[dict]] = []
+    ai_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "mcp.test" in request.url.host:
+            body = json.loads(request.content)
+            if body.get("method") == "tools/list":
+                return _mcp_rpc_response(_TOOLS_RESPONSE)
+            return _mcp_tool_response("definition data here")
+        ai_calls["n"] += 1
+        captured_messages.append(json.loads(request.content)["messages"])
+        if ai_calls["n"] == 1:
+            return httpx.Response(
+                200,
+                json=_ai_tool_call_response(
+                    "get_pipeline_definition",
+                    {"projectId": "proj-1", "definitionId": 742},  # truncated — should be 7426
+                ),
+            )
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nFixed.\n## Solution\n1. Done.\n## Summary\nOK."))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            mc = MCPClient(client, "http://mcp.test")
+            return await run_agentic_analysis(
+                error_logs=user_message,
+                mcp_client=mc,
+                ai_base_url="http://ai.test/v1/chat/completions",
+                ai_model="test-model",
+                ai_credential="",
+                http_client=client,
+                system_prompt=_DEFAULT_SYSTEM_PROMPT,
+            )
+
+    result = asyncio.run(run())
+    assert "Problem" in result
+
+    assert len(captured_messages) >= 2, "expected at least two AI calls"
+    tool_messages = [m for m in captured_messages[1] if m.get("role") == "tool"]
+    assert tool_messages, "expected a tool result message in the second AI call"
+    tool_content = tool_messages[0]["content"]
+    assert "BFF correction" in tool_content
+    assert str(DECLARED_PIPELINE_ID) in tool_content
+    assert "742" in tool_content
+    assert "definition data here" in tool_content
+
+
 # ---------------------------------------------------------------------------
-# Integration: analyze route — mcp_enabled=false (standard path unchanged)
+# Integration: analyze route — mcp_enabled=false (standard path)
 # ---------------------------------------------------------------------------
 
 def test_analyze_standard_path_unchanged_when_mcp_disabled() -> None:
@@ -558,12 +696,9 @@ def test_analyze_standard_path_unchanged_when_mcp_disabled() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    # The elapsed-time banner is prepended to the answer (new display behaviour);
-    # the underlying analysis content is unchanged.
     assert body["answer"].startswith("**Elapsed:**")
     assert body["answer"].endswith("standard answer")
     assert isinstance(body["elapsed_seconds"], float)
-    # Standard path uses the simple backend format — no "tools" array key in payload
     assert not any("tools" in p for p in ai_payloads)
 
 
@@ -576,24 +711,17 @@ def test_analyze_agentic_path_sends_tools_to_ai() -> None:
     ai_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "stageazure" in host:
+        if "stageazure" in request.url.host:
             return _azure_handler(request)
-        if "mcp.test" in host:
+        if "mcp.test" in request.url.host:
             body = json.loads(request.content)
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("yaml content here")
-        # AI backend
         ai_payloads.append(json.loads(request.content))
         return httpx.Response(
             200,
-            json={
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": "## Problem\nP\n## Solution\n1. S\n## Summary\nX.", "reasoning_content": ""},
-                }]
-            },
+            json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."),
         )
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
@@ -606,7 +734,6 @@ def test_analyze_agentic_path_sends_tools_to_ai() -> None:
 
     assert response.status_code == 200
     assert response.json()["answer"] != ""
-    # The AI must have received a tools array
     assert any("tools" in p for p in ai_payloads)
 
 
@@ -619,7 +746,6 @@ def test_analyze_agentic_path_returns_502_on_ai_failure() -> None:
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("ok")
-        # AI backend always fails
         return httpx.Response(503)
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
@@ -647,15 +773,7 @@ def test_analyze_agentic_path_sends_mcp_token() -> None:
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("ok")
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": "## Problem\nP\n## Solution\n1. S\n## Summary\nX.", "reasoning_content": ""},
-                }]
-            },
-        )
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888", mcp_token="mcp-secret")
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -680,15 +798,7 @@ def test_analyze_agentic_path_no_auth_header_when_no_token() -> None:
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("ok")
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": "## Problem\nP\n## Solution\n1. S\n## Summary\nX.", "reasoning_content": ""},
-                }]
-            },
-        )
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888", mcp_token=None)
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -701,66 +811,21 @@ def test_analyze_agentic_path_no_auth_header_when_no_token() -> None:
     assert all(h == "" for h in mcp_auth)
 
 
-def test_fix_tool_args_corrects_build_id() -> None:
-    """buildId must be corrected to the declared runId value when the LLM truncates it."""
-    from az_ai_bff.mcp_client import _fix_tool_args
-
-    declared = {"projectId": "proj-guid", "runId": 1244924, "pipelineId": 7426}
-
-    # LLM truncated buildId 1244924 → 1244 — must be corrected and a message returned
-    fixed, corrections = _fix_tool_args("get_failed_tasks", {"projectId": "proj-guid", "buildId": 1244}, declared)
-    assert fixed["buildId"] == 1244924
-    assert len(corrections) == 1
-    assert "1244924" in corrections[0]
-    assert "buildId" in corrections[0]
-
-    # Already correct — must be a no-op with no corrections
-    fixed2, corrections2 = _fix_tool_args("get_task_log", {"projectId": "proj-guid", "buildId": 1244924, "logId": 7}, declared)
-    assert fixed2["buildId"] == 1244924
-    assert corrections2 == []
-
-    # Tools that use runId (not buildId) must still be corrected as before
-    fixed3, corrections3 = _fix_tool_args("get_pipeline_run", {"projectId": "proj-guid", "runId": 1244}, declared)
-    assert fixed3["runId"] == 1244924
-    assert len(corrections3) == 1
-    assert "runId" in corrections3[0]
-
-    # pipelineId correction
-    fixed4, corrections4 = _fix_tool_args("list_pipeline_runs", {"pipelineId": 74}, declared)
-    assert fixed4["pipelineId"] == 7426
-    assert len(corrections4) == 1
-    assert "pipelineId" in corrections4[0]
-
-
 def test_analyze_agentic_path_does_not_send_logs_to_ai() -> None:
-    """When MCP is enabled, the initial user message must NOT contain the fetched
-    Azure log text — the AI should retrieve logs itself via MCP tools."""
+    """When MCP is enabled, the initial user message must not contain the fetched
+    log text — the AI retrieves logs itself via MCP tools."""
     ai_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if "stageazure" in host:
+        if "stageazure" in request.url.host:
             return _azure_handler(request)
-        if "mcp.test" in host:
+        if "mcp.test" in request.url.host:
             body = json.loads(request.content)
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("yaml content here")
-        # AI backend
         ai_payloads.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {
-                        "role": "assistant",
-                        "content": "## Problem\nP\n## Solution\n1. S\n## Summary\nX.",
-                        "reasoning_content": "",
-                    },
-                }]
-            },
-        )
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -771,13 +836,9 @@ def test_analyze_agentic_path_does_not_send_logs_to_ai() -> None:
         )
 
     assert response.status_code == 200
-    # Inspect the first AI call's user message
-    first_payload = ai_payloads[0]
-    user_messages = [m for m in first_payload["messages"] if m.get("role") == "user"]
+    user_messages = [m for m in ai_payloads[0]["messages"] if m.get("role") == "user"]
     assert user_messages, "expected at least one user message"
     user_content = user_messages[0].get("content", "")
-    # The metadata block (MCP IDs) must be present
     assert "MCP:" in user_content
-    # The raw log section must NOT be present — the AI fetches it via MCP
     assert "## Failed Task Logs" not in user_content
     assert _LOG_TEXT not in user_content
