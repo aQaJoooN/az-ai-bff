@@ -334,14 +334,21 @@ def create_app(
             # enough context to produce the final answer.
             # Streaming is not supported in agentic mode — the loop requires
             # complete messages to parse tool_calls.
+            #
+            # When MCP is enabled the BFF does NOT forward the fetched error
+            # logs to the AI.  The metadata block (project/run/pipeline IDs)
+            # is enough for the AI to call the right MCP tools and retrieve
+            # the logs itself.  This keeps the initial context window clean
+            # and prevents the model from hallucinating on stale log content.
             # ================================================================
             if resolved_settings.mcp_enabled:
                 async with slot:
                     try:
                         build_meta = _build_metadata_block(build_obj, parsed_url.project, parsed_url.build_id, parsed_url.base_url)
-                        enriched_logs = f"{build_meta}\n\n## Failed Task Logs\n{error_logs}"
+                        # Intentionally omit the fetched logs — the AI will
+                        # retrieve them via MCP tools (e.g. get_build_log).
                         answer_text = await run_agentic_analysis(
-                            error_logs=enriched_logs,
+                            error_logs=build_meta,
                             mcp_client=request.app.state.mcp_client,
                             ai_base_url=str(resolved_settings.backend_url),
                             ai_model=resolved_settings.backend_model,

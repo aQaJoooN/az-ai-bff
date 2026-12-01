@@ -627,3 +627,54 @@ def test_analyze_agentic_path_no_auth_header_when_no_token() -> None:
         )
 
     assert all(h == "" for h in mcp_auth)
+
+
+def test_analyze_agentic_path_does_not_send_logs_to_ai() -> None:
+    """When MCP is enabled, the initial user message must NOT contain the fetched
+    Azure log text — the AI should retrieve logs itself via MCP tools."""
+    ai_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if "stageazure" in host:
+            return _azure_handler(request)
+        if "mcp.test" in host:
+            body = json.loads(request.content)
+            if body.get("method") == "tools/list":
+                return _mcp_rpc_response(_TOOLS_RESPONSE)
+            return _mcp_tool_response("yaml content here")
+        # AI backend
+        ai_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "## Problem\nP\n## Solution\n1. S\n## Summary\nX.",
+                        "reasoning_content": "",
+                    },
+                }]
+            },
+        )
+
+    settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
+    with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
+        response = client.post(
+            "/api/v1/analyze",
+            json={"message": "azure build pipeline error", "data": BUILD_URL, "role": "user", "type": "normal"},
+            headers=AUTH,
+        )
+
+    assert response.status_code == 200
+    # Inspect the first AI call's user message
+    first_payload = ai_payloads[0]
+    user_messages = [m for m in first_payload["messages"] if m.get("role") == "user"]
+    assert user_messages, "expected at least one user message"
+    user_content = user_messages[0].get("content", "")
+    # The metadata block (MCP IDs) must be present
+    assert "MCP:" in user_content
+    # The raw log section must NOT be present — the AI fetches it via MCP
+    assert "## Failed Task Logs" not in user_content
+    assert _LOG_TEXT not in user_content
