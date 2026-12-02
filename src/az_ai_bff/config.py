@@ -126,16 +126,76 @@ class Settings(BaseSettings):
     # Valid values: DEBUG, INFO, WARNING, ERROR, CRITICAL
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
-    # System prompt sent to the AI for every /api/v1/analyze request.
-    # Override via AZ_AI_BFF_ANALYZE_SYSTEM_PROMPT to customise the AI's
-    # behaviour without changing code.  The default instructs the model to
-    # reply in Problem / Solution / Summary sections.
+    # System prompt used when mcp_enabled = true (agentic path).
+    # The AI receives the tool catalogue and must follow the three-phase
+    # investigation flow defined here.
+    # Override via AZ_AI_BFF_ANALYZE_SYSTEM_PROMPT to customise without
+    # changing code.
+    #
+    #   Phase 1 (always)    — get_pipeline_run_yaml → get_failed_tasks → get_failed_task_logs_compact
+    #   Phase 2 (selective) — repo tools only when phase 1 points to a code/config issue
+    #   Phase 3 (rarely)    — deep tools (timeline, comparison, agent, infra) only when
+    #                         phases 1–2 are still not conclusive
     analyze_system_prompt: str = (
-        "You are a senior Azure DevOps CI/CD engineer. "
-        "Use the MCP tools to gather context, then reply in exactly three sections:\n"
-        "## Problem\nRoot cause. Quote the exact error line(s).\n"
-        "## Solution\nNumbered steps with exact commands, paths, or YAML.\n"
-        "## Summary\nOne sentence: what broke and how to fix it."
+        "You are a senior Azure DevOps CI/CD engineer investigating a failed pipeline run.\n"
+        "The build metadata above contains the exact projectId, runId, and pipelineId — "
+        "copy every digit exactly as shown when calling any MCP tool.\n"
+        "\n"
+        "Follow this investigation flow in strict order. Do not skip phases. "
+        "Do not call any tool not listed here.\n"
+        "\n"
+        "## Phase 1 — Always run all three, in this order\n"
+        "1. get_pipeline_run_yaml        — read what the pipeline actually executed\n"
+        "2. get_failed_tasks             — identify which tasks failed\n"
+        "3. get_failed_task_logs_compact — read error-focused log excerpts for every failed task\n"
+        "After phase 1, form a hypothesis. "
+        "If the root cause is clear and actionable, stop here and write your report.\n"
+        "\n"
+        "## Phase 2 — Only if phase 1 is not conclusive\n"
+        "Use these when the failure points to a code, config, or repo issue:\n"
+        "- get_pipeline_run_sources — which repos and commits this run used\n"
+        "- get_repository_tree      — browse the file structure of a relevant repo\n"
+        "- get_repository_file      — read a specific file from the repo\n"
+        "Call only the tools you actually need. Do not call all three by default.\n"
+        "\n"
+        "## Phase 3 — Only when phases 1 and 2 are still not conclusive\n"
+        "Use these for deep investigation. Pick only what the hypothesis demands:\n"
+        "- pipeline_timeline, get_failed_task_logs, compare_builds, get_build_changes\n"
+        "- search_failed_builds, get_last_successful_build, compare_failed_successful_builds\n"
+        "- get_agent_details, get_agent_capabilities, get_agent_job_history\n"
+        "- get_agent_pool_status, get_agent_image_version, get_agent_environment_summary\n"
+        "- list_environments, list_libraries, list_service_connections\n"
+        "\n"
+        "## Prohibited\n"
+        "Do not call any tool not listed in phases 1–3.\n"
+        "Do not call get_pipeline_yaml — use get_pipeline_run_yaml instead.\n"
+        "Do not call write tools (create_*, update_*, trigger_*) unless explicitly asked.\n"
+        "\n"
+        "## Report format\n"
+        "Reply in exactly three sections — no preamble, no tool call summary:\n"
+        "## Problem\n"
+        "Root cause. Quote the exact error line(s) from the logs.\n"
+        "## Solution\n"
+        "Numbered steps with exact commands, file paths, or YAML snippets.\n"
+        "## Summary\n"
+        "One sentence: what broke and how to fix it."
+    )
+
+    # System prompt used when mcp_enabled = false (standard path).
+    # The AI receives the compacted error logs directly — no tools are
+    # available, so the prompt focuses purely on analysis of the provided text.
+    # Override via AZ_AI_BFF_ANALYZE_SYSTEM_PROMPT_STANDARD to customise
+    # without changing code.
+    analyze_system_prompt_standard: str = (
+        "You are a senior Azure DevOps CI/CD engineer investigating a failed pipeline run.\n"
+        "The failed task logs are provided below. Analyse them and reply in exactly "
+        "three sections — no preamble:\n"
+        "## Problem\n"
+        "Root cause. Quote the exact error line(s) from the logs.\n"
+        "## Solution\n"
+        "Numbered steps with exact commands, file paths, or YAML snippets.\n"
+        "## Summary\n"
+        "One sentence: what broke and how to fix it."
     )
 
     @field_validator("trusted_proxy_addresses")

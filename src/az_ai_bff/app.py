@@ -477,7 +477,7 @@ def create_app(
                 context=[
                     ChatTurn(
                         role="system",
-                        content=resolved_settings.analyze_system_prompt,
+                        content=resolved_settings.analyze_system_prompt_standard,
                     ),
                 ],
             )
