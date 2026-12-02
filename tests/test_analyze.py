@@ -191,7 +191,7 @@ def _combined_handler(ai_response: dict | None = None, azure_status: int = 200):
                 return httpx.Response(azure_status)
             return _azure_handler(request)
         # AI backend
-        return httpx.Response(200, json=ai_response or {"answer": "ai analysis result"})
+        return httpx.Response(200, json=ai_response or {"answer": "The root cause is a missing dependency in the build configuration. Install the required packages and retry the pipeline run."})
     return handler
 
 
@@ -260,7 +260,7 @@ def test_analyze_fetches_logs_and_returns_ai_answer() -> None:
         if "stageazure" in request.url.host:
             return _azure_handler(request)
         ai_payloads.append(json.loads(request.content))
-        return httpx.Response(200, json={"answer": "root cause: missing dependency"})
+        return httpx.Response(200, json={"answer": "root cause: missing dependency — install the required NuGet packages and retry the build"})
 
     with TestClient(create_app(_make_settings(), http_transport=httpx.MockTransport(handler))) as client:
         response = client.post(
@@ -274,7 +274,7 @@ def test_analyze_fetches_logs_and_returns_ai_answer() -> None:
     # The elapsed-time banner is prepended to the answer so it renders at the
     # top of the analyze page; the underlying AI analysis follows unchanged.
     assert body["answer"].startswith("**Elapsed:**")
-    assert body["answer"].endswith("root cause: missing dependency")
+    assert body["answer"].endswith("root cause: missing dependency — install the required NuGet packages and retry the build")
     assert isinstance(body["elapsed_seconds"], float)
     assert "request_id" in body
     # Error log content was sent to the AI backend

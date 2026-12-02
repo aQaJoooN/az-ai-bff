@@ -103,7 +103,7 @@ def _make_combined_handler(tags: list[str] | None = None, build_detail: dict | N
     def handler(request: httpx.Request) -> httpx.Response:
         if "stageazure" in request.url.host:
             return _azure_handler(request, tags=tags, build_detail=build_detail)
-        return httpx.Response(200, json={"answer": "ai result"})
+        return httpx.Response(200, json={"answer": "The build failed due to a network timeout pushing the Docker image to the registry. Check registry connectivity and retry the pipeline run."})
     return handler
 
 
@@ -263,7 +263,7 @@ class TestTagBasedIdempotency:
                     put_tag_calls.append(path)
                     return httpx.Response(200, json=[AI_ANALYZED_TAG])
                 return _azure_handler(request, tags=[])
-            return httpx.Response(200, json={"answer": "ai result"})
+            return httpx.Response(200, json={"answer": "The build failed due to a network timeout pushing the Docker image to the registry. Check registry connectivity and retry the pipeline run."})
 
         app = create_app(_make_settings(), http_transport=httpx.MockTransport(handler))
         with TestClient(app) as client:
@@ -308,7 +308,7 @@ class TestTagBasedIdempotency:
                 if path.endswith("/tags") and request.method == "GET":
                     return httpx.Response(503)
                 return _azure_handler(request, tags=[])
-            return httpx.Response(200, json={"answer": "ai result"})
+            return httpx.Response(200, json={"answer": "The build failed due to a network timeout pushing the Docker image to the registry. Check registry connectivity and retry the pipeline run."})
 
         app = create_app(_make_settings(), http_transport=httpx.MockTransport(handler))
         with TestClient(app) as client:
@@ -512,7 +512,7 @@ class TestCompactionInAnalyzePipeline:
                 return httpx.Response(404)
             body = json.loads(request.content)
             ai_messages.append(body.get("message", ""))
-            return httpx.Response(200, json={"answer": "compacted result"})
+            return httpx.Response(200, json={"answer": "The build failed because of a compacted error. Install the required packages and retry the pipeline run to resolve the issue."})
 
         app = create_app(_make_settings(), http_transport=httpx.MockTransport(handler))
         with TestClient(app) as client:

@@ -176,7 +176,7 @@ def _handler(request: httpx.Request) -> httpx.Response:
         if path.endswith("/logs/7"):
             return httpx.Response(200, text="step error: build failed")
         return httpx.Response(404)
-    return httpx.Response(200, json={"answer": "ai result"})
+    return httpx.Response(200, json={"answer": "The build failed due to a missing dependency. Install the required packages and retry the pipeline run."})
 
 
 class TestSignatureEnforcementHTTP:

@@ -114,6 +114,13 @@ class Settings(BaseSettings):
     #   False — run the analysis and return already_analyzed=true as a warning
     enforce_analyzed_tag: bool = False
 
+    # How many times the BFF will re-call the AI when the answer fails the
+    # validity check (looks like raw JSON / log dump instead of an analysis).
+    # 0 = no retries (accept whatever the AI returns).
+    # The first attempt is not counted as a retry, so the AI is called at most
+    # analyze_max_retries + 1 times before the BFF gives up with a 502.
+    analyze_max_retries: int = Field(default=2, ge=0, le=5)
+
     # Logging level.  Set to DEBUG to see the full AI backend request payload
     # and MCP tool results on every agentic loop iteration.
     # Valid values: DEBUG, INFO, WARNING, ERROR, CRITICAL

@@ -40,6 +40,57 @@ from az_ai_bff.token_management import TokenManager
 
 _analyze_logger = logging.getLogger("az_ai_bff.analyze")
 
+# ---------------------------------------------------------------------------
+# Analysis output validator
+# ---------------------------------------------------------------------------
+
+# A "prose line" must be at least this many characters long and start with a
+# letter.  Real analysis answers always contain such lines; log dumps and raw
+# MCP tool output do not (their lines start with ``#``, timestamps, hashes,
+# or other non-letter characters).
+_MIN_PROSE_LINE_LENGTH = 40
+
+# Minimum number of characters in the answer before we bother validating.
+_MIN_ANSWER_LENGTH = 10
+
+
+def _is_valid_analysis(text: str) -> bool:
+    """Return True if *text* looks like a real AI analysis rather than raw data.
+
+    Rejects two failure modes observed in the wild:
+
+    1. The AI returned the content of an MCP tool call verbatim — typically a
+       JSON object ``{"content": "...", "isDirectory": false}`` or a plain JSON
+       array.  These start with ``{`` or ``[`` after stripping whitespace.
+
+    2. The AI returned a raw Azure Pipelines log dump — lines that are almost
+       entirely timestamps, hex hashes, and ``##[error]`` prefixes with no
+       connected prose paragraphs.
+
+    The check requires at least one "prose line": a line that is at least
+    ``_MIN_PROSE_LINE_LENGTH`` characters long and starts with a Unicode letter
+    (not a ``#``, digit, timestamp, or hash).  Real analyses always contain
+    explanatory sentences; log dumps and tool output do not.
+    """
+    stripped = text.strip()
+    if len(stripped) < _MIN_ANSWER_LENGTH:
+        return False
+
+    # Reject bare JSON objects / arrays (MCP tool output returned verbatim).
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        return False
+
+    # Require at least one prose line: a line >= _MIN_PROSE_LINE_LENGTH chars
+    # that begins with a letter (not a log prefix, timestamp, or hash).
+    for line in stripped.splitlines():
+        line = line.strip()
+        if len(line) >= _MIN_PROSE_LINE_LENGTH and line and line[0].isalpha():
+            return True
+
+    return False
+
 
 def _build_metadata_block(build_obj: dict, project: str, build_id: str, base_url: str) -> str:
     """Format key build fields into a human-readable block for the AI prompt.
@@ -343,26 +394,62 @@ def create_app(
             # ================================================================
             if resolved_settings.mcp_enabled:
                 async with slot:
-                    try:
-                        build_meta = _build_metadata_block(build_obj, parsed_url.project, parsed_url.build_id, parsed_url.base_url)
-                        # Intentionally omit the fetched logs — the AI will
-                        # retrieve them via MCP tools (e.g. get_build_log).
-                        answer_text = await run_agentic_analysis(
-                            error_logs=build_meta,
-                            mcp_client=request.app.state.mcp_client,
-                            ai_base_url=str(resolved_settings.backend_url),
-                            ai_model=resolved_settings.backend_model,
-                            ai_credential=(
-                                resolved_settings.backend_credential.get_secret_value()
-                                if resolved_settings.backend_credential
-                                else ""
-                            ),
-                            http_client=request.app.state.http_client,
-                            system_prompt=resolved_settings.analyze_system_prompt,
-                            max_tokens=resolved_settings.max_tokens,
+                    build_meta = _build_metadata_block(build_obj, parsed_url.project, parsed_url.build_id, parsed_url.base_url)
+                    max_attempts = 1 + resolved_settings.analyze_max_retries
+                    answer_text: str | None = None
+                    last_error: str | None = None
+
+                    for attempt in range(max_attempts):
+                        try:
+                            # Intentionally omit the fetched logs — the AI will
+                            # retrieve them via MCP tools (e.g. get_build_log).
+                            candidate = await run_agentic_analysis(
+                                error_logs=build_meta,
+                                mcp_client=request.app.state.mcp_client,
+                                ai_base_url=str(resolved_settings.backend_url),
+                                ai_model=resolved_settings.backend_model,
+                                ai_credential=(
+                                    resolved_settings.backend_credential.get_secret_value()
+                                    if resolved_settings.backend_credential
+                                    else ""
+                                ),
+                                http_client=request.app.state.http_client,
+                                system_prompt=resolved_settings.analyze_system_prompt,
+                                max_tokens=resolved_settings.max_tokens,
+                            )
+                        except AgenticLoopError as exc:
+                            raise APIError(502, "ai_backend_error", str(exc)) from exc
+
+                        if _is_valid_analysis(candidate):
+                            answer_text = candidate
+                            break
+
+                        _analyze_logger.warning(
+                            "analyze_invalid_output_retry",
+                            extra={
+                                "request_id": request_id,
+                                "attempt": attempt + 1,
+                                "max_attempts": max_attempts,
+                                "answer_preview": candidate[:200],
+                            },
                         )
-                    except AgenticLoopError as exc:
-                        raise APIError(502, "ai_backend_error", str(exc)) from exc
+                        last_error = candidate
+
+                    if answer_text is None:
+                        _analyze_logger.error(
+                            "analyze_invalid_output_exhausted",
+                            extra={
+                                "request_id": request_id,
+                                "max_attempts": max_attempts,
+                                "last_answer_preview": (last_error or "")[:200],
+                            },
+                        )
+                        raise APIError(
+                            502,
+                            "ai_invalid_output",
+                            "AI backend did not return a valid analysis after "
+                            f"{max_attempts} attempt(s) — please retry",
+                        )
 
                     analyzed_at = datetime.now(timezone.utc).isoformat()
                     elapsed_seconds = round(time.monotonic() - flow_start, 3)
@@ -445,7 +532,42 @@ def create_app(
 
             # Non-streaming path
             async with slot:
-                ai_response = await request.app.state.chat_service.create_response(log_chat_request, request_id)
+                max_attempts = 1 + resolved_settings.analyze_max_retries
+                ai_response = None
+                last_answer: str | None = None
+
+                for attempt in range(max_attempts):
+                    candidate_response = await request.app.state.chat_service.create_response(log_chat_request, request_id)
+                    if _is_valid_analysis(candidate_response.answer):
+                        ai_response = candidate_response
+                        break
+                    _analyze_logger.warning(
+                        "analyze_invalid_output_retry",
+                        extra={
+                            "request_id": request_id,
+                            "attempt": attempt + 1,
+                            "max_attempts": max_attempts,
+                            "answer_preview": candidate_response.answer[:200],
+                        },
+                    )
+                    last_answer = candidate_response.answer
+
+                if ai_response is None:
+                    _analyze_logger.error(
+                        "analyze_invalid_output_exhausted",
+                        extra={
+                            "request_id": request_id,
+                            "max_attempts": max_attempts,
+                            "last_answer_preview": (last_answer or "")[:200],
+                        },
+                    )
+                    raise APIError(
+                        502,
+                        "ai_invalid_output",
+                        "AI backend did not return a valid analysis after "
+                        f"{max_attempts} attempt(s) — please retry",
+                    )
+
                 analyzed_at = datetime.now(timezone.utc).isoformat()
                 elapsed_seconds = round(time.monotonic() - flow_start, 3)
                 request.state.backend_id = ai_response.backend_id

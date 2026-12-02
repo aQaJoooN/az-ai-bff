@@ -684,7 +684,7 @@ def test_analyze_standard_path_unchanged_when_mcp_disabled() -> None:
         if "stageazure" in request.url.host:
             return _azure_handler(request)
         ai_payloads.append(json.loads(request.content))
-        return httpx.Response(200, json={"answer": "standard answer"})
+        return httpx.Response(200, json={"answer": "The standard path analysis found the root cause in the build configuration and suggests the following remediation steps."})
 
     settings = _make_settings(mcp_enabled=False)
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -697,7 +697,7 @@ def test_analyze_standard_path_unchanged_when_mcp_disabled() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["answer"].startswith("**Elapsed:**")
-    assert body["answer"].endswith("standard answer")
+    assert body["answer"].endswith("the following remediation steps.")
     assert isinstance(body["elapsed_seconds"], float)
     assert not any("tools" in p for p in ai_payloads)
 
@@ -721,7 +721,7 @@ def test_analyze_agentic_path_sends_tools_to_ai() -> None:
         ai_payloads.append(json.loads(request.content))
         return httpx.Response(
             200,
-            json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."),
+            json=_ai_stop_response("## Problem\nThe build failed due to a network error connecting to the Docker registry.\n## Solution\n1. Check the agent firewall rules and retry the pipeline run.\n## Summary\nNetwork timeout caused the push to fail — fix connectivity and retry."),
         )
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
@@ -773,7 +773,7 @@ def test_analyze_agentic_path_sends_mcp_token() -> None:
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("ok")
-        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nThe build failed due to a network error connecting to the Docker registry.\n## Solution\n1. Check the agent firewall rules and retry the pipeline run.\n## Summary\nNetwork timeout caused the push to fail — fix connectivity and retry."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888", mcp_token="mcp-secret")
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -798,7 +798,7 @@ def test_analyze_agentic_path_no_auth_header_when_no_token() -> None:
             if body.get("method") == "tools/list":
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("ok")
-        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nThe build failed due to a network error connecting to the Docker registry.\n## Solution\n1. Check the agent firewall rules and retry the pipeline run.\n## Summary\nNetwork timeout caused the push to fail — fix connectivity and retry."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888", mcp_token=None)
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
@@ -825,7 +825,7 @@ def test_analyze_agentic_path_does_not_send_logs_to_ai() -> None:
                 return _mcp_rpc_response(_TOOLS_RESPONSE)
             return _mcp_tool_response("yaml content here")
         ai_payloads.append(json.loads(request.content))
-        return httpx.Response(200, json=_ai_stop_response("## Problem\nP\n## Solution\n1. S\n## Summary\nX."))
+        return httpx.Response(200, json=_ai_stop_response("## Problem\nThe build failed due to a network error connecting to the Docker registry.\n## Solution\n1. Check the agent firewall rules and retry the pipeline run.\n## Summary\nNetwork timeout caused the push to fail — fix connectivity and retry."))
 
     settings = _make_settings(mcp_enabled=True, mcp_url="http://mcp.test:8888")
     with TestClient(create_app(settings, http_transport=httpx.MockTransport(handler))) as client:
