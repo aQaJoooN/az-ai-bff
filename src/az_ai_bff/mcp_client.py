@@ -48,11 +48,21 @@ _MAX_ITERATIONS = 10
 # structured JSON rather than log text.
 _MCP_TOOL_RESULT_CHAR_LIMIT = 50_000
 
-# Tools whose results are never truncated regardless of size.  These produce
-# dense, structured data where every character is load-bearing (e.g. full
-# pipeline YAML or task logs).  Add a tool name here only when truncation has
-# been observed to cut off information the AI genuinely needs.
-_MCP_NO_TRUNCATE_TOOLS: frozenset[str] = frozenset()
+# Hard ceiling applied to tools in _MCP_NO_TRUNCATE_TOOLS.  These tools bypass
+# the normal 50k limit but are still capped here to prevent runaway context growth.
+_MCP_TOOL_RESULT_CHAR_LIMIT_EXTENDED = 100_000
+
+# Tools whose results are exempt from the normal 50k limit and use the extended
+# 100k ceiling instead.  Use for tools that produce dense, structured data where
+# truncation at 50k has been observed to cut off information the AI needs.
+_MCP_NO_TRUNCATE_TOOLS: frozenset[str] = frozenset({
+    "get_pipeline_run_yaml",
+    "get_repository_file",
+    "pipeline_timeline",
+    "list_environments",
+    "list_libraries",
+    "list_service_connections",
+})
 
 # Minimum number of digits an integer argument must have before the truncation
 # heuristic considers it a candidate for a declared ID.  Small values like
@@ -491,10 +501,15 @@ async def run_agentic_analysis(
                     tool_result = "\n".join(corrections) + "\n" + tool_result
 
                 original_chars = len(tool_result)
-                if original_chars > _MCP_TOOL_RESULT_CHAR_LIMIT and tool_name not in _MCP_NO_TRUNCATE_TOOLS:
-                    truncated_chars = original_chars - _MCP_TOOL_RESULT_CHAR_LIMIT
+                char_limit = (
+                    _MCP_TOOL_RESULT_CHAR_LIMIT_EXTENDED
+                    if tool_name in _MCP_NO_TRUNCATE_TOOLS
+                    else _MCP_TOOL_RESULT_CHAR_LIMIT
+                )
+                if original_chars > char_limit:
+                    truncated_chars = original_chars - char_limit
                     tool_result = (
-                        tool_result[:_MCP_TOOL_RESULT_CHAR_LIMIT]
+                        tool_result[:char_limit]
                         + f"\n[... {truncated_chars} characters truncated"
                         " — full pipeline data was truncated to fit context window]"
                     )
@@ -503,7 +518,7 @@ async def run_agentic_analysis(
                         extra={
                             "tool": tool_name,
                             "original_chars": original_chars,
-                            "limit": _MCP_TOOL_RESULT_CHAR_LIMIT,
+                            "limit": char_limit,
                             "truncated_chars": truncated_chars,
                         },
                     )
