@@ -402,7 +402,37 @@ class AzureDevOpsLogFetcher:
         for task in failed_tasks:
             log_ref = task.get("log")
             if not log_ref:
+                # No log attached — synthesize a diagnostic block from the
+                # timeline record itself.  This covers stages/jobs that fail
+                # before any task runs (e.g. missing environment, approval
+                # gate not found, agent pool unavailable).
+                task_name = task.get("name", "unknown")
+                record_type = task.get("type", "unknown")
+                result = task.get("result", "unknown")
+                state = task.get("state", "unknown")
+                issues = task.get("issues") or []
+                error_count = task.get("errorCount", 0)
+                warning_count = task.get("warningCount", 0)
+
+                lines = [
+                    f"type={record_type} result={result} state={state}",
+                    f"errorCount={error_count} warningCount={warning_count}",
+                ]
+                for issue in issues:
+                    category = issue.get("type", "issue")
+                    msg = issue.get("message", "")
+                    if msg:
+                        lines.append(f"[{category}] {msg}")
+                if not issues:
+                    lines.append("(no log available — the failure occurred before any task ran)")
+
+                synthetic = "\n".join(lines)
+                content_hash = _content_hash(synthetic)
+                if content_hash not in seen_hashes:
+                    seen_hashes.add(content_hash)
+                    all_compacted.append(f"=== {task_name} ===\n{synthetic}")
                 continue
+
             log_url = log_ref.get("url")
             if not log_url:
                 log_id = log_ref.get("id")
@@ -410,7 +440,23 @@ class AzureDevOpsLogFetcher:
                     continue
                 log_url = f"{api_base}/build/builds/{parsed.build_id}/logs/{log_id}?api-version=6.0"
 
-            log_text = await self._get_text(log_url)
+            try:
+                log_text = await self._get_text(log_url)
+            except BuildLogFetchError as exc:
+                # Log fetch failed for this task — synthesize a minimal
+                # diagnostic block so analysis can still proceed.
+                task_name = task.get("name", "unknown task")
+                logger.warning(
+                    "analyze_log_fetch_failed",
+                    extra={"build_id": parsed.build_id, "task": task_name, "error": str(exc)},
+                )
+                synthetic = f"(log fetch failed: {exc})"
+                content_hash = _content_hash(synthetic)
+                if content_hash not in seen_hashes:
+                    seen_hashes.add(content_hash)
+                    all_compacted.append(f"=== {task_name} ===\n{synthetic}")
+                continue
+
             compacted = compact_log(log_text)
 
             # Skip tasks whose compacted content is identical to one already included.
