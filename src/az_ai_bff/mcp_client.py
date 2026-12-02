@@ -46,7 +46,13 @@ _MAX_ITERATIONS = 10
 # window.  Only the tool result text is truncated — log compaction (compact_log
 # in analyze.py) is intentionally NOT applied here because MCP responses may be
 # structured JSON rather than log text.
-_MCP_TOOL_RESULT_CHAR_LIMIT = 20_000
+_MCP_TOOL_RESULT_CHAR_LIMIT = 50_000
+
+# Tools whose results are never truncated regardless of size.  These produce
+# dense, structured data where every character is load-bearing (e.g. full
+# pipeline YAML or task logs).  Add a tool name here only when truncation has
+# been observed to cut off information the AI genuinely needs.
+_MCP_NO_TRUNCATE_TOOLS: frozenset[str] = frozenset()
 
 # Minimum number of digits an integer argument must have before the truncation
 # heuristic considers it a candidate for a declared ID.  Small values like
@@ -59,10 +65,14 @@ _MIN_HEURISTIC_DIGITS = 3
 # The IDs are always quoted strings in the prompt (to prevent LLM truncation),
 # but the MCP tool schemas declare runId / pipelineId as integers, so we
 # extract them as strings and coerce to int when correcting tool arguments.
+#
+# pipelineId is optional in the match: when _build_metadata_block cannot
+# resolve the definition ID it falls back to "unknown" (non-numeric), which
+# must not prevent runId correction from working.
 _MCP_HEADER_RE = re.compile(
     r'MCP:\{"projectId":"(?P<projectId>[^"]+)"'
     r',"runId":"(?P<runId>\d+)"'
-    r',"pipelineId":"(?P<pipelineId>\d+)"\}',
+    r'(?:,"pipelineId":"(?P<pipelineId>\d+)")?\}',
 )
 
 
@@ -70,18 +80,21 @@ def _extract_declared_ids(messages: list[dict[str, Any]]) -> dict[str, Any]:
     """Return the {projectId, runId, pipelineId} declared in the first user message.
 
     Returns an empty dict if the header is absent (e.g. in tests that don't
-    inject the metadata block).
+    inject the metadata block).  pipelineId is omitted from the result when
+    the build metadata block could not resolve a numeric definition ID.
     """
     for msg in messages:
         if msg.get("role") == "user":
             content = msg.get("content") or ""
             m = _MCP_HEADER_RE.search(str(content))
             if m:
-                return {
+                result: dict[str, Any] = {
                     "projectId": m.group("projectId"),
                     "runId": int(m.group("runId")),
-                    "pipelineId": int(m.group("pipelineId")),
                 }
+                if m.group("pipelineId") is not None:
+                    result["pipelineId"] = int(m.group("pipelineId"))
+                return result
             break
     return {}
 
@@ -478,7 +491,7 @@ async def run_agentic_analysis(
                     tool_result = "\n".join(corrections) + "\n" + tool_result
 
                 original_chars = len(tool_result)
-                if original_chars > _MCP_TOOL_RESULT_CHAR_LIMIT:
+                if original_chars > _MCP_TOOL_RESULT_CHAR_LIMIT and tool_name not in _MCP_NO_TRUNCATE_TOOLS:
                     truncated_chars = original_chars - _MCP_TOOL_RESULT_CHAR_LIMIT
                     tool_result = (
                         tool_result[:_MCP_TOOL_RESULT_CHAR_LIMIT]
